@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // One section of a catalogue page (Home, New, Radio, a genre, a show, an
@@ -20,8 +21,8 @@ Column {
 
   property var section: ({})
   property var service: null
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
 
   // Anything but a song: the window routes it (detail page, station, link).
   signal activateItem(var entry)

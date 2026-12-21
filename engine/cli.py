@@ -289,7 +289,7 @@ def cmd_signin(args) -> int:
                       "to check it." % len(token))
             return 0
     finally:
-        # The window (and its DevTools port) has done its job either way.
+        # The window has done its job either way.
         auth.close_login()
 
 

@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../components"
 
@@ -11,8 +12,8 @@ Item {
 
   property var service: null
   property var args: ({})
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
 
   signal open(string view, var args)
   signal playTracks(var tracks, int index, var context)
@@ -133,7 +134,7 @@ Item {
       visible: root.error !== ""
       textFormat: Text.PlainText
       text: root.error
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.body
     }

@@ -323,6 +323,23 @@ class SignOut(AuthDaemonCase):
         # And the old command name still works.
         self.assertTrue((await d.cmd_signout({}))["signedOut"])
 
+    async def test_a_sign_out_that_would_not_last_is_reported_and_undone(self):
+        auth.save("TOKEN", storefront="gb")
+        d = self.daemon()
+        with self.fetch({"TOKEN": ACCOUNT_GB}):
+            await d._refresh_api()
+        with mock.patch.object(auth, "_write", side_effect=OSError(28, "No space left on device")), \
+                mock.patch.object(Path, "unlink", side_effect=OSError(30, "Read-only file system")):
+            with self.assertRaises(ApiError) as caught:
+                await d.cmd_signOut({})
+        self.assertEqual(caught.exception.code, "sign-out-failed")
+        self.assertIn("Not signed out", caught.exception.message)
+        self.assertTrue(d.auth_state()["signedIn"])
+        self.assertFalse(d.auth_state()["signedOut"])
+        self.assertEqual(d.api.media_user_token, "TOKEN")
+        # What the next start would find is what the user was told.
+        self.assertEqual(self.daemon().auth_state()["hasToken"], True)
+
     async def test_shutdown_stops_the_waiter_thread(self):
         d = self.daemon()
         d._auth_cancel = threading.Event()

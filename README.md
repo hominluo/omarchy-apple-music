@@ -224,9 +224,10 @@ for later API and licence calls. The browser closes itself as soon as the
 daemon has a token Apple accepts. It also closes when sign-in is cancelled, and
 after ten minutes.
 
-The token is read from the live page over a DevTools port that listens on
-loopback only and exists only while that window is open, and, once the browser
-has written it, from the profile's cookie database.
+The token is read from the live page over a private pipe between the daemon and
+that browser (`--remote-debugging-pipe`; no port is opened, so nothing else on
+the machine can reach the session), and, once the browser has written it, from
+the profile's cookie database. If the daemon goes away, the window closes too.
 
 When there is no stored token, the daemon looks for an existing Apple Music
 session cookie when it starts. By default it reads only the plugin's own
@@ -242,7 +243,8 @@ say so and offer Sign in again. Sign out (in the window header, also while the
 token is rejected; press it twice to confirm) deletes the stored token, and the Apple cookies and site storage
 in the plugin's own profile. Your daily browsers are left alone. Sign out
 sticks: the daemon stops searching for a session at startup until you sign in
-again yourself.
+again yourself. If that cannot be saved (a full disk, say), you are told so and
+stay signed in, instead of being signed back in at the next start.
 
 ## Widevine device
 

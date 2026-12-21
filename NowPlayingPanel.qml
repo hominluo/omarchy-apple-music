@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "components"
 
@@ -28,11 +29,11 @@ Panel {
   property var service: null
 
   readonly property var barIdentity: hostWidget || root
-  readonly property color foreground: bar ? bar.barForeground : Color.foreground
+  readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color dim: Util.alpha(foreground, 0.6)
   readonly property color faint: Util.alpha(foreground, 0.4)
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // ---- service shortcuts -------------------------------------------------
@@ -536,7 +537,7 @@ Panel {
               service: root.service
               foreground: root.foreground
               accent: root.accent
-              background: Color.menu.background
+              background: Commons.Color.menu.background
               fontFamily: root.fontFamily
               // The dropdown's own keys (see onTextKey).
               keyHints: ({ previous: "p", next: "n", playPause: "Space", shuffle: "s", repeat: "r" })

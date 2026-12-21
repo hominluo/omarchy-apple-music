@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // One track in a list: number (or the playing marker), title, artist, length.
@@ -17,9 +18,9 @@ Item {
   property bool showArtist: true
   property bool showAlbum: false
   property string stage: ""        // queued | resolving | downloading | decrypting | failed
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
-  property color selectedBackground: Color.menu.selectedBackground
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
+  property color selectedBackground: Commons.Color.menu.selectedBackground
   property bool menuEnabled: false
 
   signal activated()
@@ -166,7 +167,7 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     textFormat: Text.PlainText
     text: root.failed ? "unavailable" : formatTime(root.durationMs)
-    color: root.failed ? Color.urgent : Util.alpha(root.foreground, 0.45)
+    color: root.failed ? Commons.Color.urgent : Util.alpha(root.foreground, 0.45)
     font.family: Style.font.family
     font.pixelSize: Style.font.bodySmall
     renderType: Text.NativeRendering

@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "components"
 
@@ -42,14 +43,14 @@ Item {
   property bool editing: false
 
   // ---- theme -------------------------------------------------------------
-  readonly property color background: Color.menu.background
-  readonly property color foreground: Color.menu.text
-  readonly property color border: Color.menu.border
-  readonly property color scrim: Color.menu.scrim
-  readonly property color selectedBackground: Color.menu.selectedBackground
-  readonly property color selectedText: Color.menu.selectedText
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
+  readonly property color background: Commons.Color.menu.background
+  readonly property color foreground: Commons.Color.menu.text
+  readonly property color border: Commons.Color.menu.border
+  readonly property color scrim: Commons.Color.menu.scrim
+  readonly property color selectedBackground: Commons.Color.menu.selectedBackground
+  readonly property color selectedText: Commons.Color.menu.selectedText
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
   readonly property color dim: Util.alpha(foreground, 0.6)
   readonly property color faint: Util.alpha(foreground, 0.4)
   readonly property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
@@ -1240,8 +1241,8 @@ Item {
             return Math.max(margin, Math.min(top, menuLayer.height - height - margin))
           }
           radius: Style.cornerRadius
-          color: Color.popups.background
-          borderSpec: Border.localOrSurfaceSpec("popups", "border", Color.popups.border, Color.popups.border, Math.max(1, Style.normalBorderWidth))
+          color: Commons.Color.popups.background
+          borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Math.max(1, Style.normalBorderWidth))
           padding: Style.spacing.xs
 
           // Swallows clicks between the rows, so they do not close the menu.
@@ -1262,7 +1263,7 @@ Item {
               bottomPadding: Style.spacing.xs
               textFormat: Text.PlainText
               text: root.menuSong ? String(root.menuSong.title || "") : ""
-              color: Util.alpha(Color.popups.text, 0.55)
+              color: Util.alpha(Commons.Color.popups.text, 0.55)
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
@@ -1278,7 +1279,7 @@ Item {
                 width: menuColumn.width
                 height: Style.space(30)
                 leftAlign: true
-                foreground: Color.popups.text
+                foreground: Commons.Color.popups.text
                 accent: root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.body

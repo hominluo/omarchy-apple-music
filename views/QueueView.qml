@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../components"
 
@@ -9,8 +10,8 @@ Item {
 
   property var service: null
   property var args: ({})
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
 
   signal playTracks(var tracks, int index, var context)
   signal jump(int index)

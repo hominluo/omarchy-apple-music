@@ -1082,7 +1082,7 @@ class Daemon:
         except asyncio.CancelledError:
             # Cancelled mid-launch (quit, shutdown): the launch runs on in
             # its thread and opens the window anyway, with no waiter to ever
-            # close it or its DevTools port. Let it finish, then close it.
+            # close it. Let it finish, then close it.
             try:
                 await launch
             except BaseException:  # noqa: BLE001 - already on the way out
@@ -1162,9 +1162,8 @@ class Daemon:
                 ok = await self._refresh_api()
                 if ok or not self.account_record.get("expired"):
                     # Accepted, or Apple could not be reached to check it:
-                    # either way this is the session, and the window (with
-                    # its DevTools port) has done its job. The UI hears
-                    # first, so a failure closing the window cannot hide a
+                    # either way this is the session, and the window has
+                    # done its job. The UI hears first, so a failure closing the window cannot hide a
                     # saved session.
                     await self._emit_state("auth")
                     await asyncio.to_thread(auth.close_login)
@@ -1219,7 +1218,15 @@ class Daemon:
         self._cancel_signin()
         if self._verify_task is not None:
             self._verify_task.cancel()
-        self.account_record = await asyncio.to_thread(auth.sign_out)
+        try:
+            self.account_record = await asyncio.to_thread(
+                auth.sign_out, bool(self.settings.get("importBrowserCookies")))
+        except auth.SignOutError as error:
+            # Still signed in, and shown that way: the next start would be.
+            log.warning("sign-out failed: %s", error)
+            await self._emit_state("auth")
+            raise ApiError(f"Not signed out: {error}. Free some disk space or check the "
+                           "plugin's data folder, then try again", code="sign-out-failed") from error
         if self.api:
             self.api.media_user_token = ""
         await self._emit_state("auth")

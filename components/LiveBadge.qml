@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The "LIVE" tag of a live radio stream (Apple Music 1, a broadcaster).
@@ -10,8 +11,8 @@ import qs.Ui
 Rectangle {
   id: root
 
-  property color accent: Color.accent
-  property color textColor: Color.menu.background
+  property color accent: Commons.Color.accent
+  property color textColor: Commons.Color.menu.background
   property string fontFamily: Style.font.family
   property string text: "LIVE"
   property real fontSize: Style.font.caption

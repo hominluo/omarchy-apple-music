@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The progress line under the player: filled to the play position, and a
@@ -10,8 +11,8 @@ Item {
 
   property real position: 0        // seconds
   property real duration: 0        // seconds
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
   property bool enabled: true
 
   signal seeked(real position)

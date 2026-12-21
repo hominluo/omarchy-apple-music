@@ -7,17 +7,18 @@ plugin (``data/chrome``), launched with ``--password-store=basic`` so the
 cookie is encrypted with Chrome's well-known Linux key instead of whatever
 keyring happens to be running.
 
-While the window is open the token is read from the page itself over the
-DevTools port (see cdp.py; Chrome batches cookie writes, so the database can
-lag the page by half a minute), and from the cookie database once Chrome has
-flushed it. The window is closed as soon as the token is in hand, or when the
-sign-in is cancelled or times out, so the unauthenticated DevTools endpoint
-lives only as long as the sign-in does.
+While the window is open the token is read from the page itself over a
+private DevTools pipe (see cdp.py; Chrome batches cookie writes, so the
+database can lag the page by half a minute), and from the cookie database once
+Chrome has flushed it. The window is closed as soon as the token is in hand,
+or when the sign-in is cancelled or times out.
 
 The token is stored in ``account.json`` with mode 0600 and is the only secret
 the daemon holds. Signing out keeps that file, with no token and a
 ``signedOut`` flag, so the next start does not find the old session again and
-sign back in by itself; only an explicit sign-in clears the flag.
+sign back in by itself; only an explicit sign-in clears the flag. That record
+is on disk before anything else is removed, and a sign-out that cannot be made
+to last is an error, not a success (see sign_out).
 """
 
 import json
@@ -306,6 +307,7 @@ def discover(browsers: bool = False) -> tuple[Path, str] | None:
 # the profile lock yet still counts as starting, and so its exit is reaped.
 _launched: subprocess.Popen | None = None
 _launched_at = 0.0
+_launched_pipe: cdp.Pipe | None = None
 _launch_lock = threading.Lock()
 
 
@@ -333,6 +335,11 @@ def _current_launch() -> subprocess.Popen | None:
         return _launched
 
 
+def _launched_by_us() -> cdp.Pipe | None:
+    with _launch_lock:
+        return _launched_pipe
+
+
 def _clean_profile_first() -> None:
     """Finish a sign-out that could not remove the Apple session (its window
     would not close, or the cookie database would not open). Without this the
@@ -351,19 +358,19 @@ def _clean_profile_first() -> None:
 
 
 def launch_login(storefront: str = "us") -> dict:
-    global _launched, _launched_at
+    global _launched, _launched_at, _launched_pipe
     chrome = config.find_chrome()
     if not chrome:
         raise RuntimeError("No Chrome, Chromium, Brave or Edge found on this system")
     profile = config.login_profile()
     _clean_profile_first()
-    if login_running():
+    # A second click during a cold start: that browser is on its way. Another
+    # one would hand its window over to it and leave us holding the wrong pipe.
+    starting = _launched_alive() and time.monotonic() - _launched_at < LOGIN_STARTUP_GRACE
+    if login_running() or starting:
         return {"running": True, "profile": str(profile)}
-    # A port file from an earlier run would be probed until the new window
-    # writes its own; whatever listens on that port now is not ours.
-    cdp.forget_port(profile)
     url = f"https://music.apple.com/{storefront or 'us'}/new"
-    proc = subprocess.Popen(
+    proc, pipe = cdp.launch(
         [
             chrome,
             f"--user-data-dir={profile}",
@@ -371,26 +378,19 @@ def launch_login(storefront: str = "us") -> dict:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-features=Translate",
-            # Port 0: Chrome picks one and records it in DevToolsActivePort.
-            # The daemon only reads the page with it (see cdp.py); nothing
-            # listens on a fixed port that another instance could take. The
-            # listener is loopback (Chrome's default, stated anyway) and
-            # goes when the window is closed after sign-in.
-            "--remote-debugging-port=0",
-            "--remote-debugging-address=127.0.0.1",
             # A normal window, not --app: Apple's sign-in opens its own popup
             # for the Apple ID form, and app-mode windows refuse popups.
             "--new-window",
             "--window-size=1180,960",
             url,
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
         env=_display(),
     )
     with _launch_lock:
-        _launched, _launched_at = proc, time.monotonic()
+        previous = _launched_pipe
+        _launched, _launched_at, _launched_pipe = proc, time.monotonic(), pipe
+    if previous is not None:
+        previous.close()
     return {"running": True, "profile": str(profile), "url": url}
 
 
@@ -402,16 +402,15 @@ def close_login(wait: float = CLOSE_WAIT) -> bool:
     SIGKILL: a killed Chrome leaves the profile to be repaired next time.
     """
     profile = config.login_profile()
+    pipe = _launched_by_us()
     if not login_running() and _launched_alive():
         _settle_launch(wait)
     if login_running():
-        try:
-            cdp.close_browser(profile)
-        except (cdp.CdpError, OSError) as error:
-            # A failed close must not end the caller (a sign-in that has
-            # already saved its token): SIGTERM below still closes it.
-            log.debug("Browser.close: %s", error)
-        if not _wait_closed(wait):
+        # No pipe: a window another process opened (the daemon's, seen from
+        # the command line). SIGTERM is all there is for that one.
+        if pipe is not None:
+            cdp.close_browser(pipe)
+        if pipe is None or not _wait_closed(wait):
             pid = cdp.browser_pid(profile)
             if pid is not None:
                 try:
@@ -420,14 +419,15 @@ def close_login(wait: float = CLOSE_WAIT) -> bool:
                     pass
                 _wait_closed(wait)
     _launched_alive()  # reap it if it has gone
-    cdp.forget_port(profile)
+    if pipe is not None:
+        pipe.close()
     return not login_running()
 
 
 def _settle_launch(wait: float) -> None:
     """The browser launch_login started is alive but does not hold the
     profile yet: a sign-in cancelled (quit, sign-out) in the first second of
-    a cold start. Left alone it would open its window and DevTools port with
+    a cold start. Left alone it would open its window with
     nothing watching or closing it. It gets the moment it needs to take the
     lock, so the clean close works; one that still has not is ended."""
     deadline = time.monotonic() + wait
@@ -469,7 +469,12 @@ def token_from_window() -> str | None:
     Chrome batches cookie writes, so a session can be minutes old before the
     database shows it, while the page knows the token immediately.
     """
-    return cdp.page_token(config.login_profile())
+    pipe = _launched_by_us()
+    # Before the browser holds the profile it is still starting, and asking
+    # would only wait for the answer.
+    if pipe is None or not login_running():
+        return None
+    return cdp.page_token(pipe)
 
 
 def current_token(reject=(), disk: bool = True) -> str | None:
@@ -559,12 +564,31 @@ def load() -> dict:
 
 
 def _write(record: dict) -> dict:
+    """Replace account.json, and return only once the disk has it."""
     path = config.auth_path()
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, indent=2) + "\n", "utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+        with open(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(fd, 0o600)  # a leftover from an older version
+            handle.write(json.dumps(record, indent=2) + "\n")
+            handle.flush()
+            os.fsync(fd)
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    _sync_dir(path.parent)
     return record
+
+
+def _sync_dir(directory: Path) -> None:
+    """Make a rename or an unlink in `directory` survive a power cut."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def save(token: str, source: str = "", storefront: str = "", account: dict | None = None) -> dict:
@@ -615,21 +639,61 @@ def forget_profile_session(profile: Path | None = None) -> bool:
     return clean and read_profile_token(profile) is None
 
 
-def sign_out() -> dict:
-    """Forget the account: the stored token, the profile's session, and a
-    flag so startup discovery leaves the user signed out."""
-    close_login()
-    record = dict(DEFAULT_ACCOUNT, savedAt=int(time.time()), signedOut=True)
-    if not forget_profile_session():
-        log.warning("the sign-in profile still holds an Apple session")
-        # Recorded, so the daemon can say so and launch_login finishes the
-        # job before the next window opens (Chrome is gone by then).
-        record["profileDirty"] = True
+class SignOutError(RuntimeError):
+    """The sign-out would not survive a restart, so it did not happen."""
+
+
+def _record_sign_out(record: dict) -> OSError | None:
+    """Put the signed-out record on disk; the error if it is not there."""
     try:
-        return _write(record)
+        _write(record)
+        return None
     except OSError as error:
-        log.warning("could not record the sign-out: %s", error)
+        first = error
+    # A full disk: the old record's own space may be what the new one needs,
+    # and with the old one gone its token cannot come back whatever happens.
+    try:
+        config.auth_path().unlink(missing_ok=True)
+        _sync_dir(config.auth_path().parent)
+        _write(record)
+        return None
+    except OSError as error:
+        log.warning("could not record the sign-out: %s; %s", first, error)
+        return error
+
+
+def sign_out(importing: bool = False) -> dict:
+    """Forget the account: the stored token, the profile's session, and a
+    flag so startup discovery leaves the user signed out.
+
+    The record goes to disk first, marked profileDirty, so a crash at any
+    point after it leaves the user signed out with the rest still to clean.
+    Without it the next start would load the old token, or find a session in
+    the profile or (`importing`: the daily browsers are read too) elsewhere.
+    When one of those is possible this raises SignOutError: the caller must
+    not say "signed out" about something a restart undoes.
+    """
+    close_login()
+    record = dict(DEFAULT_ACCOUNT, savedAt=int(time.time()), signedOut=True, profileDirty=True)
+    unsaved = _record_sign_out(record)
+    if unsaved is not None and config.auth_path().exists() and not signed_out():
+        raise SignOutError(f"the saved account could not be replaced ({unsaved.strerror or unsaved})")
+    clean = forget_profile_session()
+    if unsaved is not None and (importing or not clean):
+        raise SignOutError(f"the sign-out could not be saved ({unsaved.strerror or unsaved})")
+    if not clean:
+        # The flag stays: the daemon says so, and launch_login finishes the
+        # job before the next window opens (Chrome is gone by then).
+        log.warning("the sign-in profile still holds an Apple session")
         return record
+    del record["profileDirty"]
+    if unsaved is None:
+        try:
+            _write(record)
+        except OSError as error:
+            # Signed out all the same; the next sign-in only cleans once more.
+            log.warning("could not update the sign-out record: %s", error)
+    return record
 
 
 def clear() -> None:

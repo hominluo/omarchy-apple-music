@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // A cover tile for anything the catalogue lists: an album, playlist, artist,
@@ -19,8 +20,8 @@ Item {
   property real tileSize: Style.space(150)
   // A wide (hero) tile: the featured row at the top of Radio and New.
   property bool wide: false
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
 
   signal activated()
   // Right-click: the view decides whether this item has a menu (songs do).
@@ -70,14 +71,14 @@ Item {
     delay: 400
     padding: 0
     background: Rectangle {
-      color: Color.tooltip.background
-      border.color: Color.tooltip.border
+      color: Commons.Color.tooltip.background
+      border.color: Commons.Color.tooltip.border
       border.width: Math.max(1, Style.normalBorderWidth)
     }
     contentItem: Text {
       textFormat: Text.PlainText
       text: "Videos are not supported"
-      color: Color.tooltip.text
+      color: Commons.Color.tooltip.text
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       leftPadding: Style.spacing.controlPaddingX

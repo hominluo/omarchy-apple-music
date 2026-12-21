@@ -6,27 +6,36 @@ session's ``media-user-token`` cookie can sit in memory for half a minute
 before the cookie database sees it, and the web player itself knows the token
 the moment the user finishes signing in.
 
-Only what is needed is implemented: find the page over HTTP, open its
-websocket, evaluate one expression, and close the browser once sign-in is
-over. Chrome's own port is read from ``DevToolsActivePort`` in the profile, so
-nothing is hard-coded.
+Only what is needed is implemented: start the browser with a private pipe to
+it, find the page, evaluate one expression, and close the browser once
+sign-in is over.
 
-The endpoint has no authentication, so it is kept small: Chrome binds it to
-loopback, every connection here goes to 127.0.0.1 whatever Chrome reports,
-and a port file is only believed while the Chrome that wrote it is alive
-(otherwise whatever took the port since would be asked for a token).
+DevTools has no authentication, and a TCP listener on loopback is open to
+every account on the machine. So there is none: Chrome is started with
+``--remote-debugging-pipe`` and talks over two pipes it inherits. No other
+process can connect to them. Chrome also quits when its end of the pipe
+closes, so a daemon that dies takes the sign-in window with it.
 """
 
-import base64
+import fcntl
 import json
 import os
+import select
 import socket
-import struct
+import subprocess
+import threading
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import config
+# A reply is a token or a list of tabs; more than this is not an answer.
+MAX_MESSAGE = 4 << 20
+PAGE_HOST = "music.apple.com"
 
-LOOPBACK = "127.0.0.1"
+# Chrome reads commands on fd 3 and writes replies on fd 4. bash puts them
+# there (Python's preexec_fn is not safe in a process with threads) and then
+# becomes the browser, so the pid is the browser's own.
+_ON_3_AND_4 = 'r=$1 w=$2; shift 2; exec 3<&"$r" 4>&"$w" {r}<&- {w}>&-; exec "$@"'
 
 
 class CdpError(Exception):
@@ -54,176 +63,155 @@ def browser_pid(profile: Path) -> int | None:
     return pid_number
 
 
-def _active_port(profile: Path) -> tuple[int, str] | None:
-    """(port, browser websocket path) from DevToolsActivePort, when it was
-    written by the Chrome that holds the profile now.
-
-    Chrome writes the file at startup and leaves it behind when it exits, so
-    a file older than the current lock, or with no live lock at all, is from
-    an earlier run and its port may belong to anything by now.
-    """
-    path = profile / "DevToolsActivePort"
-    if browser_pid(profile) is None:
-        return None
+def _above_stdio(fd: int) -> int:
+    """The same pipe end on a number bash's redirections cannot clobber."""
     try:
-        lines = path.read_text("utf-8").splitlines()
-        written = path.stat().st_mtime
-        locked = os.lstat(profile / "SingletonLock").st_mtime
-        port = int(lines[0].strip())
-    except (OSError, ValueError, IndexError):
-        return None
-    if not 0 < port < 65536 or written + 2 < locked:
-        return None
-    browser_path = lines[1].strip() if len(lines) > 1 else ""
-    return port, browser_path
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+    finally:
+        os.close(fd)
 
 
-def _port(profile: Path) -> int | None:
-    active = _active_port(profile)
-    return active[0] if active else None
+class Pipe:
+    """Our end of a browser's DevTools pipe: JSON messages, NUL-terminated."""
 
+    def __init__(self, read_fd: int, write_fd: int):
+        self._read_fd = read_fd
+        self._write_fd = write_fd
+        self._buffer = b""
+        self._next_id = 0
+        self._closed = False
+        self._lock = threading.Lock()
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
 
-def forget_port(profile: Path) -> None:
-    """Remove a port file left by an earlier run, so nothing probes it."""
-    if browser_pid(profile) is not None:
-        return
-    try:
-        (profile / "DevToolsActivePort").unlink()
-    except OSError:
-        pass
+    def call(self, method: str, params: dict | None = None, session: str = "",
+             timeout: float = 3.0) -> dict:
+        """Send one command and return its result."""
+        with self._lock:
+            if self._closed:
+                raise CdpError("the pipe is closed")
+            deadline = time.monotonic() + timeout
+            self._next_id += 1
+            message = {"id": self._next_id, "method": method, "params": params or {}}
+            if session:
+                message["sessionId"] = session
+            self._send(json.dumps(message).encode() + b"\0", deadline)
+            while True:
+                reply = self._receive(deadline)
+                # Events, and answers to a call that timed out, are skipped.
+                if reply.get("id") != message["id"]:
+                    continue
+                if reply.get("error"):
+                    raise CdpError(str(reply["error"].get("message", "refused")))
+                return reply.get("result") or {}
 
+    def _wait(self, fd: int, event: int, deadline: float) -> None:
+        poller = select.poll()
+        poller.register(fd, event)
+        if not poller.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+            raise CdpError("no answer from the browser")
 
-def _http_json(port: int, path: str):
-    import urllib.request
+    def _send(self, data: bytes, deadline: float) -> None:
+        sent = 0
+        while sent < len(data):
+            self._wait(self._write_fd, select.POLLOUT, deadline)
+            try:
+                sent += os.write(self._write_fd, data[sent:])
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                raise CdpError(str(error)) from error
 
-    try:
-        with urllib.request.urlopen(f"http://{LOOPBACK}:{port}{path}", timeout=3) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except Exception as error:  # noqa: BLE001 - Chrome may be starting or gone
-        raise CdpError(str(error)) from error
-
-
-def _pages(port: int) -> list[dict]:
-    pages = _http_json(port, "/json")
-    return pages if isinstance(pages, list) else []
-
-
-def _ws_path(url: str) -> str:
-    """The path of a ws:// URL Chrome reported. Only the path is used: the
-    host is always loopback, whatever the URL says."""
-    return "/" + url.split("/", 3)[3] if url.count("/") >= 3 else "/"
-
-
-class _WebSocket:
-    """Just enough RFC 6455 for DevTools: text frames, client masking."""
-
-    def __init__(self, host: str, port: int, path: str, timeout: float = 5.0):
-        try:
-            self.sock = socket.create_connection((host, port), timeout=timeout)
-        except OSError as error:  # Chrome went away between /json and here
-            raise CdpError(str(error)) from error
-        key = base64.b64encode(os.urandom(16)).decode()
-        request = (
-            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
-            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        try:
-            self.sock.sendall(request.encode())
-            buffered = b""
-            while b"\r\n\r\n" not in buffered:
-                chunk = self.sock.recv(4096)
-                if not chunk:
-                    raise CdpError("websocket closed during handshake")
-                buffered += chunk
-            head, _, self._rest = buffered.partition(b"\r\n\r\n")
-            if b" 101 " not in head.split(b"\r\n")[0]:
-                raise CdpError("websocket upgrade refused")
-        except (OSError, CdpError) as error:
-            self.close()
-            if isinstance(error, CdpError):
-                raise
-            raise CdpError(str(error)) from error
-
-    # -- framing ----------------------------------------------------------
-    def send(self, payload: dict) -> None:
-        data = json.dumps(payload).encode()
-        header = bytearray([0x81])
-        length = len(data)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < (1 << 16):
-            header.append(0x80 | 126)
-            header += struct.pack(">H", length)
-        else:
-            header.append(0x80 | 127)
-            header += struct.pack(">Q", length)
-        mask = os.urandom(4)
-        header += mask
-        self.sock.sendall(bytes(header) + bytes(byte ^ mask[i % 4] for i, byte in enumerate(data)))
-
-    def _read_exact(self, count: int) -> bytes:
-        while len(self._rest) < count:
-            chunk = self.sock.recv(65536)
+    def _receive(self, deadline: float) -> dict:
+        while b"\0" not in self._buffer:
+            if len(self._buffer) > MAX_MESSAGE:
+                self._shut()
+                raise CdpError("the browser's answer is too large")
+            self._wait(self._read_fd, select.POLLIN, deadline)
+            try:
+                chunk = os.read(self._read_fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                raise CdpError(str(error)) from error
             if not chunk:
-                raise CdpError("websocket closed")
-            self._rest += chunk
-        data, self._rest = self._rest[:count], self._rest[count:]
-        return data
+                raise CdpError("the browser closed the pipe")
+            self._buffer += chunk
+        data, _, self._buffer = self._buffer.partition(b"\0")
+        try:
+            reply = json.loads(data.decode("utf-8", "replace"), strict=False)
+        except ValueError as error:
+            raise CdpError("a torn reply") from error
+        return reply if isinstance(reply, dict) else {}
 
-    def recv(self) -> dict:
-        first, second = self._read_exact(2)
-        opcode = first & 0x0F
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack(">H", self._read_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack(">Q", self._read_exact(8))[0]
-        data = self._read_exact(length)
-        if opcode == 0x8:
-            raise CdpError("websocket closed by peer")
-        if opcode == 0x9:  # ping
-            self.send({"pong": True})
-            return self.recv()
-        return json.loads(data.decode("utf-8"), strict=False)
+    def _shut(self) -> None:
+        if not self._closed:
+            self._closed = True
+            os.close(self._read_fd)
+            os.close(self._write_fd)
 
     def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        with self._lock:
+            self._shut()
 
 
-def evaluate(expression: str, profile: Path | None = None, timeout: float = 6.0,
-             user_gesture: bool = False):
+def launch(command: list[str], env: dict | None = None) -> tuple[subprocess.Popen, Pipe]:
+    """Start a browser with a DevTools pipe that only this process holds."""
+    fds: list[int] = []
+    try:
+        for end in (*os.pipe(), *os.pipe()):
+            fds.append(end)
+        for index, fd in enumerate(fds):
+            fds[index] = -1
+            fds[index] = _above_stdio(fd)
+        commands_r, commands_w, replies_r, replies_w = fds
+        proc = subprocess.Popen(
+            ["bash", "-p", "-c", _ON_3_AND_4, "bash", str(commands_r), str(replies_w),
+             command[0], "--remote-debugging-pipe", *command[1:]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(commands_r, replies_w),
+            start_new_session=True,
+            env=env,
+        )
+    except BaseException:
+        for fd in fds:
+            if fd >= 0:
+                os.close(fd)
+        raise
+    os.close(commands_r)
+    os.close(replies_w)
+    return proc, Pipe(replies_r, commands_w)
+
+
+def _is_player(target: dict) -> bool:
+    url = urlsplit(str(target.get("url") or ""))
+    return target.get("type") == "page" and url.scheme == "https" and url.hostname == PAGE_HOST
+
+
+def evaluate(pipe: Pipe, expression: str):
     """Evaluate one expression in the Apple Music page and return its value."""
-    profile = profile or config.login_profile()
-    port = _port(profile)
-    if not port:
-        raise CdpError("no DevToolsActivePort")
-    pages = [p for p in _pages(port) if p.get("type") == "page"]
-    page = next((p for p in pages if "music.apple.com" in p.get("url", "")), None)
+    targets = pipe.call("Target.getTargets").get("targetInfos") or []
+    page = next((t for t in targets if _is_player(t)), None)
     if page is None:
         raise CdpError("no Apple Music page")
-    path = _ws_path(page.get("webSocketDebuggerUrl", ""))
-    websocket = _WebSocket(LOOPBACK, port, path, timeout=timeout)
+    session = str(pipe.call("Target.attachToTarget",
+                            {"targetId": page.get("targetId"), "flatten": True}).get("sessionId") or "")
+    if not session:
+        raise CdpError("could not attach to the page")
     try:
-        websocket.send({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {"expression": expression, "returnByValue": True,
-                       "awaitPromise": True, "userGesture": bool(user_gesture)},
-        })
-        for _ in range(20):
-            message = websocket.recv()
-            if message.get("id") == 1:
-                result = message.get("result") or {}
-                if result.get("exceptionDetails"):
-                    raise CdpError(str(result["exceptionDetails"].get("text", "exception")))
-                return (result.get("result") or {}).get("value")
-        raise CdpError("no answer from the page")
+        result = pipe.call("Runtime.evaluate",
+                           {"expression": expression, "returnByValue": True, "awaitPromise": True},
+                           session=session)
     finally:
-        websocket.close()
+        try:
+            pipe.call("Target.detachFromTarget", {"sessionId": session})
+        except CdpError:
+            pass
+    if result.get("exceptionDetails"):
+        raise CdpError(str(result["exceptionDetails"].get("text", "exception")))
+    return (result.get("result") or {}).get("value")
 
 
 TOKEN_EXPRESSION = """(() => {
@@ -238,39 +226,23 @@ TOKEN_EXPRESSION = """(() => {
 })()"""
 
 
-def close_browser(profile: Path | None = None, timeout: float = 5.0) -> None:
-    """Ask the Chrome holding `profile` to quit, the way its own menu does.
+def close_browser(pipe: Pipe) -> None:
+    """Ask the browser to quit, the way its own menu does.
 
     Browser.close is a clean shutdown: cookies are flushed and the profile
-    lock is released. It goes to the browser target (DevToolsActivePort's
-    second line, or /json/version), not a page, so it works whatever tab is
-    in front. Chrome may drop the connection before it answers.
+    lock is released. Chrome may drop the pipe before it answers, and that
+    is an answer too.
     """
-    profile = profile or config.login_profile()
-    active = _active_port(profile)
-    if not active:
-        raise CdpError("no DevToolsActivePort")
-    port, path = active
-    if not path.startswith("/devtools/browser/"):
-        version = _http_json(port, "/json/version")
-        path = _ws_path(str((version or {}).get("webSocketDebuggerUrl") or ""))
-    websocket = _WebSocket(LOOPBACK, port, path, timeout=timeout)
     try:
-        try:
-            websocket.send({"id": 1, "method": "Browser.close"})
-            for _ in range(20):
-                if websocket.recv().get("id") == 1:
-                    return
-        except (CdpError, OSError):
-            return  # closed under us: that is the answer
-    finally:
-        websocket.close()
+        pipe.call("Browser.close")
+    except CdpError:
+        pass
 
 
-def page_token(profile: Path | None = None) -> str | None:
+def page_token(pipe: Pipe) -> str | None:
     """The token the signed-in page holds, when the window is still open."""
     try:
-        value = evaluate(TOKEN_EXPRESSION, profile=profile)
-    except (CdpError, OSError, ValueError):  # a timeout mid-frame, a torn reply
+        value = evaluate(pipe, TOKEN_EXPRESSION)
+    except CdpError:
         return None
     return str(value) if value else None

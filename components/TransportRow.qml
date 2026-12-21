@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Shuffle · previous · play/pause · next · repeat.
@@ -12,9 +13,9 @@ Item {
   id: root
 
   property var service: null
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
-  property color background: Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
+  property color background: Commons.Color.menu.background
   property string fontFamily: Style.font.family
   property bool large: false
   property bool hasCursor: false

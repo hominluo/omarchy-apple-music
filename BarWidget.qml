@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Window
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The bar cell: a music glyph, the current track, and the host for the
@@ -47,7 +48,7 @@ BarWidget {
     onTriggered: root.bindService()
   }
 
-  readonly property color foreground: bar ? bar.barForeground : Color.foreground
+  readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool playing: service ? service.playing : false
   readonly property bool hasSong: service ? service.hasSong : false

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../components"
 
@@ -17,8 +18,8 @@ Item {
   property var service: null
   property string kind: "home"     // home | new | radio | grouping | curator | charts
   property var args: ({})
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
   // Shared with the window, so walking back to a page shows it at once (and
   // then refreshes) instead of starting from "Loading…".
   property var pageCache: null
@@ -154,7 +155,7 @@ Item {
     visible: !root.needsAccount && root.error !== "" && root.sections.length === 0
     textFormat: Text.PlainText
     text: root.error
-    color: Color.urgent
+    color: Commons.Color.urgent
     font.family: Style.font.family
     font.pixelSize: Style.font.body
     wrapMode: Text.WordWrap

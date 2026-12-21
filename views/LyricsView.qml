@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../components"
 
@@ -15,8 +16,8 @@ Item {
 
   property var service: null
   property var args: ({})
-  property color foreground: Color.menu.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.menu.text
+  property color accent: Commons.Color.accent
 
   signal open(string view, var args)
 
@@ -169,7 +170,7 @@ Item {
         default: return ""
       }
     }
-    color: root.status === "error" ? Color.urgent : Util.alpha(root.foreground, 0.55)
+    color: root.status === "error" ? Commons.Color.urgent : Util.alpha(root.foreground, 0.55)
     font.family: Style.font.family
     font.pixelSize: Style.font.body
   }

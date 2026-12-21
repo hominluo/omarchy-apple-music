@@ -3,7 +3,7 @@
 The browser is tests/fake_chrome.py behind a wrapper script, so the real
 launch_login, wait_for_token, cdp client and close path run against a
 process that behaves like Chrome on the parts they touch: a profile lock that
-appears late, DevToolsActivePort, /json, a page websocket and Browser.close.
+appears late, the DevTools pipe and Browser.close.
 Every path points into a temp dir; no real browser, keyring or Apple.
 """
 
@@ -80,7 +80,9 @@ class AuthCase(unittest.TestCase):
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(5)
-        auth._launched = None
+        if auth._launched_pipe is not None:
+            auth._launched_pipe.close()
+        auth._launched = auth._launched_pipe = None
         self.find.stop()
         self.env.stop()
         self.tmp.cleanup()
@@ -106,10 +108,9 @@ class SlowBrowserStart(AuthCase):
         token = auth.wait_for_token(timeout=15, interval=0.1)
         self.assertEqual(token, "NEWTOKEN")
         self.assertGreater(time.monotonic() - started, 1.0)
-        # F39: closed once the token is in hand, its port file with it.
+        # F39: closed once the token is in hand.
         self.assertFalse(auth.login_running())
-        self.assertIn("Browser.close /devtools/browser/B1", self.chrome_log())
-        self.assertFalse((self.profile / "DevToolsActivePort").exists())
+        self.assertIn("Browser.close browser", self.chrome_log())
 
     def test_a_browser_that_never_appears_is_given_up_on(self):
         with mock.patch.object(auth, "LOGIN_STARTUP_GRACE", 0.5), \
@@ -191,24 +192,45 @@ class WindowLifetime(AuthCase):
         self.assertTrue(auth.close_login(wait=0.5))
         self.assertFalse(auth.login_running())
 
-    def test_a_stale_port_file_is_not_probed(self):
-        """F39: DevToolsActivePort outlives Chrome; its port may be anyone's."""
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        self.addCleanup(listener.close)
-        (self.profile / "DevToolsActivePort").write_text(
-            f"{listener.getsockname()[1]}\n/devtools/browser/X\n", "utf-8")
-        self.assertIsNone(cdp._port(self.profile))  # no live lock
-        self.assertIsNone(cdp.page_token(self.profile))
-        # Older than the live lock: from an earlier run.
-        os.symlink(f"{socket.gethostname()}-{os.getpid()}", self.profile / "SingletonLock")
-        old = time.time() - 60
-        os.utime(self.profile / "DevToolsActivePort", (old, old))
-        self.assertIsNone(cdp._port(self.profile))
-        os.unlink(self.profile / "SingletonLock")
-        cdp.forget_port(self.profile)
-        self.assertFalse((self.profile / "DevToolsActivePort").exists())
+    def test_devtools_is_a_pipe_nobody_else_can_reach(self):
+        """A TCP listener on loopback is open to every local account."""
+        self.page("TOKEN")
+        auth.launch_login()
+        self.wait_running()
+        self.assertEqual(auth.token_from_window(), "TOKEN")
+        pid = cdp.browser_pid(self.profile)
+        self.assertEqual(pid, auth._launched.pid)  # bash became the browser
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        self.assertIn(b"--remote-debugging-pipe", command)
+        self.assertFalse([a for a in command if a.startswith((b"--remote-debugging-port", b"--remote-debugging-address"))])
+        fds = {name: os.readlink(f"/proc/{pid}/fd/{name}") for name in os.listdir(f"/proc/{pid}/fd")}
+        self.assertFalse([t for t in fds.values() if t.startswith("socket:")])
+        # Only 3 and 4 carry the pipes: no stray copy keeps one open.
+        self.assertEqual(sorted(n for n, t in fds.items() if t.startswith("pipe:")), ["3", "4"])
+
+    def test_the_window_goes_when_the_daemon_does(self):
+        auth.launch_login()
+        self.wait_running()
+        auth._launched_pipe.close()
+        self.assertTrue(auth._wait_closed(5))
+        self.assertIn("pipe closed", self.chrome_log())
+
+    def test_a_window_of_another_process_is_not_asked_but_can_be_closed(self):
+        self.page("TOKEN")
+        auth.launch_login()
+        self.wait_running()
+        with mock.patch.object(auth, "_launched_pipe", None):
+            self.assertIsNone(auth.token_from_window())
+            self.assertTrue(auth.close_login())
+
+    def test_a_second_click_during_a_cold_start_opens_one_browser(self):
+        with mock.patch.dict(os.environ, {"FAKE_CHROME_DELAY": "0.5"}):
+            auth.launch_login()
+            first = auth._launched
+            self.assertTrue(auth.launch_login()["running"])
+        self.assertIs(auth._launched, first)
+        self.wait_running()
+        self.assertTrue(auth.close_login())
 
     def test_another_hosts_lock_is_not_a_running_window(self):
         os.symlink(f"some-other-host-{os.getpid()}", self.profile / "SingletonLock")
@@ -270,19 +292,42 @@ class WindowLifetime(AuthCase):
         # Given up on only one grace period after the second launch was seen.
         self.assertGreaterEqual(time.monotonic() - started, 0.9)
 
-    def test_a_dropped_devtools_socket_does_not_escape_close(self):
-        class Broken:
-            def __init__(self, *args, **kwargs):
-                pass
+    def test_a_dropped_pipe_does_not_escape_close(self):
+        read_fd, their_write = os.pipe()
+        their_read, write_fd = os.pipe()
+        os.close(their_write)
+        os.close(their_read)
+        pipe = cdp.Pipe(read_fd, write_fd)
+        self.addCleanup(pipe.close)
+        self.assertIsNone(cdp.close_browser(pipe))
+        self.assertIsNone(cdp.page_token(pipe))
 
-            def send(self, payload):
-                raise BrokenPipeError("gone")
 
-            def close(self):
-                pass
-        with mock.patch.object(cdp, "_active_port", return_value=(1, "/devtools/browser/B1")), \
-                mock.patch.object(cdp, "_WebSocket", Broken):
-            self.assertIsNone(cdp.close_browser(self.profile))
+class PipeProtocol(unittest.TestCase):
+    def setUp(self):
+        read_fd, self.write = os.pipe()
+        self.read, write_fd = os.pipe()
+        self.pipe = cdp.Pipe(read_fd, write_fd)
+        self.addCleanup(self.pipe.close)
+        for fd in (self.write, self.read):
+            self.addCleanup(os.close, fd)
+
+    def test_a_late_answer_is_not_taken_for_the_next_one(self):
+        with self.assertRaises(cdp.CdpError):
+            self.pipe.call("One", timeout=0.05)
+        os.write(self.write, b'{"id":1,"result":{"v":"late"}}\0{"method":"event"}\0{"id":2,"result":{"v":"right"}}\0')
+        self.assertEqual(self.pipe.call("Two", timeout=1), {"v": "right"})
+
+    def test_an_error_and_an_endless_answer_end_the_call(self):
+        os.write(self.write, b'{"id":1,"error":{"message":"no such target"}}\0')
+        with self.assertRaisesRegex(cdp.CdpError, "no such target"):
+            self.pipe.call("One", timeout=1)
+        with mock.patch.object(cdp, "MAX_MESSAGE", 1000):
+            os.write(self.write, b"x" * 5000)
+            with self.assertRaisesRegex(cdp.CdpError, "too large"):
+                self.pipe.call("Two", timeout=1)
+        with self.assertRaisesRegex(cdp.CdpError, "closed"):
+            self.pipe.call("Three", timeout=1)
 
 
 class SignOut(AuthCase):
@@ -334,6 +379,70 @@ class SignOut(AuthCase):
         forget.assert_called_once()
         self.assertNotIn("profileDirty", auth.load())
         self.assertTrue(auth.signed_out())
+
+    def failing_write(self, failures: int):
+        """The first `failures` writes of account.json hit a full disk."""
+        real, left = auth._write, [failures]
+
+        def write(record):
+            if left[0] > 0:
+                left[0] -= 1
+                raise OSError(28, "No space left on device")
+            return real(record)
+        return mock.patch.object(auth, "_write", side_effect=write)
+
+    def test_the_record_is_on_disk_before_anything_else_goes(self):
+        auth.save("TOKEN")
+        seen = []
+
+        def forget():
+            seen.append(auth.load())
+            return True
+        with mock.patch.object(auth, "forget_profile_session", side_effect=forget):
+            auth.sign_out()
+        self.assertTrue(seen[0]["signedOut"] and seen[0]["profileDirty"])
+        self.assertEqual(seen[0]["mediaUserToken"], "")
+
+    def test_a_full_disk_drops_the_old_record_to_make_room(self):
+        auth.save("TOKEN")
+        with self.failing_write(1):
+            auth.sign_out()
+        self.assertTrue(auth.signed_out())
+
+    def test_a_sign_out_that_a_restart_would_undo_is_an_error(self):
+        auth.save("TOKEN")
+        make_cookie_db(self.profile / "Default" / "Cookies",
+                       [(".music.apple.com", auth.COOKIE_NAME, "TOKEN", 0)])
+        # The old file can be neither replaced nor removed.
+        with self.failing_write(9), mock.patch.object(Path, "unlink", side_effect=OSError(30, "Read-only file system")):
+            with self.assertRaisesRegex(auth.SignOutError, "could not be replaced"):
+                auth.sign_out()
+        self.assertEqual(auth.load()["mediaUserToken"], "TOKEN")
+        self.assertEqual(auth.read_profile_token(self.profile), "TOKEN")  # nothing half done
+        # The file is gone, but a startup search would find a session again.
+        with self.failing_write(9), mock.patch.object(auth, "forget_profile_session", return_value=False):
+            with self.assertRaisesRegex(auth.SignOutError, "could not be saved"):
+                auth.sign_out()
+        auth.save("TOKEN")
+        with self.failing_write(9), self.assertRaises(auth.SignOutError):
+            auth.sign_out(importing=True)
+
+    def test_no_file_and_no_session_is_signed_out_even_without_a_record(self):
+        auth.save("TOKEN")
+        make_cookie_db(self.profile / "Default" / "Cookies",
+                       [(".music.apple.com", auth.COOKIE_NAME, "TOKEN", 0)])
+        with self.failing_write(9):
+            self.assertTrue(auth.sign_out()["signedOut"])
+        self.assertFalse(config.auth_path().exists())
+        self.assertIsNone(auth.discover())
+
+    def test_a_failed_write_leaves_the_old_record_and_no_temp_file(self):
+        auth.save("TOKEN")
+        with mock.patch.object(auth.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                auth.save("OTHER")
+        self.assertEqual(auth.load()["mediaUserToken"], "TOKEN")
+        self.assertEqual([p.name for p in config.data_dir().glob("account*")], ["account.json"])
 
     def test_no_window_while_the_old_session_cannot_be_removed(self):
         with mock.patch.object(auth, "forget_profile_session", return_value=False):
